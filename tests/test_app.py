@@ -2531,6 +2531,154 @@ def test_action_forms_are_fully_translated():
     assert not untranslated, "нет перевода:\n  " + "\n  ".join(untranslated)
 
 
+def _add_stored_backup(device_id: int | None, device_name: str, filename: str) -> tuple[int, object]:
+    """Создать запись и файл бэкапа для тестов страницы резервных копий."""
+    from app.config import settings
+    from app.database import execute, utcnow
+
+    settings.backup_dir.mkdir(parents=True, exist_ok=True)
+    path = settings.backup_dir / filename
+    path.write_bytes(b"test backup")
+    backup_id = execute(
+        "INSERT INTO backups (device_id, device_name, kind, filename, size, created_at)"
+        " VALUES (?,?,?,?,?,?)",
+        (device_id, device_name, "export" if filename.endswith(".rsc") else "binary",
+         filename, path.stat().st_size, utcnow()),
+    )
+    return backup_id, path
+
+
+def test_bulk_delete_backups_removes_selected_files_and_records(client):
+    """Удаляются только выбранные файлы и их строки в БД."""
+    stamp = time.time_ns()
+    first_id, first_path = _add_stored_backup(
+        None, "bulk-delete", f"bulk-delete-{stamp}-1.rsc")
+    second_id, second_path = _add_stored_backup(
+        None, "bulk-delete", f"bulk-delete-{stamp}-2.backup")
+    keep_id, keep_path = _add_stored_backup(
+        None, "bulk-delete", f"bulk-delete-{stamp}-keep.rsc")
+
+    response = client.post("/api/backups/bulk-delete", json={
+        "backup_ids": [first_id, second_id, first_id],
+    })
+
+    assert response.status_code == 200
+    assert response.json()["deleted"] == 2
+    assert not first_path.exists()
+    assert not second_path.exists()
+    assert keep_path.exists()
+    assert query_one("SELECT id FROM backups WHERE id = ?", (first_id,)) is None
+    assert query_one("SELECT id FROM backups WHERE id = ?", (second_id,)) is None
+    assert query_one("SELECT id FROM backups WHERE id = ?", (keep_id,)) is not None
+
+
+def test_bulk_delete_backups_validates_all_ids_before_deleting(client):
+    """Неверный идентификатор не должен приводить к частичному удалению."""
+    backup_id, path = _add_stored_backup(
+        None, "bulk-delete-invalid", f"bulk-delete-invalid-{time.time_ns()}.rsc")
+
+    response = client.post("/api/backups/bulk-delete", json={
+        "backup_ids": [backup_id, 2_147_483_647],
+    })
+
+    assert response.status_code == 404
+    assert response.json()["error"] == "Один или несколько файлов не найдены"
+    assert path.exists()
+    assert query_one("SELECT id FROM backups WHERE id = ?", (backup_id,)) is not None
+
+
+def test_bulk_delete_backups_enforces_permission_and_scope(client, router):
+    """Для массового удаления нужны право и доступ ко всем выбранным устройствам."""
+    from app.database import query_one
+
+    mine = _add_device(client, router, "bulk-bk-mine")
+    theirs = _add_device(client, router, "bulk-bk-theirs")
+    mine_id, mine_path = _add_stored_backup(
+        mine, "bulk-bk-mine", f"bulk-bk-mine-{time.time_ns()}.rsc")
+    theirs_id, theirs_path = _add_stored_backup(
+        theirs, "bulk-bk-theirs", f"bulk-bk-theirs-{time.time_ns()}.rsc")
+    _make_user(
+        client, "bulk-bk-limited", ["backups.view", "backups.delete"],
+        scope_all=False, devices=[mine])
+    _make_user(client, "bulk-bk-viewer", ["backups.view"])
+
+    with _as("bulk-bk-limited") as limited:
+        denied = limited.post("/api/backups/bulk-delete", json={
+            "backup_ids": [mine_id, theirs_id],
+        })
+        assert denied.status_code == 403
+        assert mine_path.exists() and theirs_path.exists()
+
+        allowed = limited.post("/api/backups/bulk-delete", json={
+            "backup_ids": [mine_id],
+        })
+        assert allowed.status_code == 200
+        assert not mine_path.exists()
+        assert query_one("SELECT id FROM backups WHERE id = ?", (mine_id,)) is None
+        assert theirs_path.exists()
+
+    with _as("bulk-bk-viewer") as viewer:
+        denied = viewer.post("/api/backups/bulk-delete", json={
+            "backup_ids": [theirs_id],
+        })
+        assert denied.status_code == 403
+        assert theirs_path.exists()
+
+
+def test_bulk_delete_controls_require_delete_permission(client):
+    """Выбор и действие массового удаления видны только тем, у кого есть право."""
+    _make_user(client, "bulk-bk-ui-viewer", ["backups.view"])
+
+    admin_page = client.get("/backups").text
+    assert 'id="backup-select-all"' in admin_page
+    assert 'id="backup-bulk-delete"' in admin_page
+
+    with _as("bulk-bk-ui-viewer") as viewer:
+        page = viewer.get("/backups").text
+        assert 'id="backup-select-all"' not in page
+        assert 'id="backup-bulk-delete"' not in page
+        assert 'onclick="deleteBackup(' not in page
+
+
+def test_bulk_delete_interface_and_errors_are_translated(client):
+    """Новые подписи, подтверждение и ошибки массового удаления доступны по-английски."""
+    from app.database import execute
+
+    backup_id, path = _add_stored_backup(
+        None, "bulk-delete-translation", f"bulk-delete-translation-{time.time_ns()}.rsc")
+    client.get("/lang/en", follow_redirects=False)
+    try:
+        page = client.get("/backups").text
+        for text in (
+            "Select all backups on this page",
+            "Select backup",
+            "Selected:",
+            "Delete selected",
+            "Delete the selected backup files from the server?",
+        ):
+            assert text in page
+
+        empty = client.post("/api/backups/bulk-delete", json={"backup_ids": []})
+        assert empty.status_code == 400
+        assert empty.json()["error"] == "No files selected"
+
+        invalid = client.post("/api/backups/bulk-delete", json={
+            "backup_ids": ["not-an-id"],
+        })
+        assert invalid.status_code == 400
+        assert invalid.json()["error"] == "Invalid file selection"
+
+        missing = client.post("/api/backups/bulk-delete", json={
+            "backup_ids": [2_147_483_647],
+        })
+        assert missing.status_code == 404
+        assert missing.json()["error"] == "One or more files were not found"
+    finally:
+        client.get("/lang/ru", follow_redirects=False)
+        path.unlink(missing_ok=True)
+        execute("DELETE FROM backups WHERE id = ?", (backup_id,))
+
+
 def test_russian_literals_in_expressions_go_through_the_filter():
     """
     Русский текст внутри `{{ ... }}` должен проходить через фильтр `| t`.

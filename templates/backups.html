@@ -67,6 +67,13 @@
     <table class="sortable" id="backups-table">
         <thead>
         <tr>
+            {% if can('backups.delete') %}
+            <th class="no-sort" style="width:36px">
+                <input type="checkbox" id="backup-select-all"
+                       aria-label="{{ _('Выбрать все бэкапы на странице') }}"
+                       onchange="toggleAllBackups(this.checked)">
+            </th>
+            {% endif %}
             <th>Устройство</th>
             <th>Файл</th>
             <th class="nowrap">Тип</th>
@@ -78,6 +85,13 @@
         <tbody>
         {% for b in backups %}
             <tr>
+                {% if can('backups.delete') %}
+                <td>
+                    <input type="checkbox" class="backup-select" value="{{ b.id }}"
+                           aria-label="{{ _('Выбрать бэкап') }} {{ b.filename.split('/')[-1] }}"
+                           onchange="updateBackupSelection()">
+                </td>
+                {% endif %}
                 <td>
                     {% if b.device_id %}<a href="/devices/{{ b.device_id }}">{{ b.device_name }}</a>
                     {% else %}{{ b.device_name }}{% endif %}
@@ -93,11 +107,13 @@
                         <a class="btn sm" href="/backups/{{ b.id }}/diff">Изменения</a>
                     {% endif %}
                     <a class="btn sm" href="/backups/{{ b.id }}/download">Скачать</a>
+                    {% if can('backups.delete') %}
                     <button class="btn sm danger" onclick="deleteBackup({{ b.id }})">×</button>
+                    {% endif %}
                 </td>
             </tr>
         {% else %}
-            <tr><td colspan="6" class="empty">
+            <tr><td colspan="{{ 7 if can('backups.delete') else 6 }}" class="empty">
                 {% if filtered %}По этому запросу ничего не найдено
                 {% else %}Бэкапов пока нет. Запустите действие «Снять бэкап»{% endif %}
             </td></tr>
@@ -105,6 +121,14 @@
         </tbody>
     </table>
 </div>
+{% if can('backups.delete') %}
+<div class="bulkbar" id="backup-bulkbar">
+    <div class="selected">{{ _('Выбрано:') }} <span id="backup-selected-count">0</span></div>
+    <button class="btn danger" id="backup-bulk-delete" onclick="deleteSelectedBackups()" disabled>
+        {{ _('Удалить выбранные') }}
+    </button>
+</div>
+{% endif %}
 </div>
 
 {% include "partials/pager.html" %}
@@ -297,6 +321,48 @@
         } catch (err) { toast(err.message, 'error'); }
     }
 
+    function selectedBackupIds() {
+        return Array.from(document.querySelectorAll('.backup-select:checked'))
+            .map((checkbox) => Number(checkbox.value));
+    }
+
+    function toggleAllBackups(checked) {
+        document.querySelectorAll('.backup-select').forEach((checkbox) => {
+            checkbox.checked = checked;
+        });
+        updateBackupSelection();
+    }
+
+    function updateBackupSelection() {
+        const checkboxes = Array.from(document.querySelectorAll('.backup-select'));
+        const selected = selectedBackupIds();
+        const selectAll = document.getElementById('backup-select-all');
+        const bulkbar = document.getElementById('backup-bulkbar');
+        const button = document.getElementById('backup-bulk-delete');
+        const count = document.getElementById('backup-selected-count');
+
+        if (!bulkbar || !button || !count) { return; }
+        bulkbar.classList.toggle('show', selected.length > 0);
+        button.disabled = selected.length === 0;
+        count.textContent = String(selected.length);
+        if (selectAll) {
+            selectAll.checked = checkboxes.length > 0 && selected.length === checkboxes.length;
+            selectAll.indeterminate = selected.length > 0 && selected.length < checkboxes.length;
+        }
+    }
+
+    async function deleteSelectedBackups() {
+        const backupIds = selectedBackupIds();
+        if (!backupIds.length) { return; }
+        const question = T('Удалить выбранные файлы бэкапа с сервера?')
+            + '\n' + T('Выбрано:') + ' ' + backupIds.length;
+        if (!confirm(question)) { return; }
+        try {
+            await api('/api/backups/bulk-delete', { json: { backup_ids: backupIds } });
+            window.location.reload();
+        } catch (err) { toast(err.message, 'error'); }
+    }
+
     /* ------------------------------------------------------------ расписание */
 
     function ruleTargetChanged() {
@@ -366,5 +432,6 @@
     }
 
     ruleTargetChanged();
+    updateBackupSelection();
 </script>
 {% endblock %}
