@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse, JSONResponse
 
-from .. import configdiff, panelbackup, permissions, schedules, worker
+from .. import configdiff, i18n, panelbackup, permissions, schedules, worker
 from ..auth import Forbidden, client_ip, current_user, require
 from ..config import settings
 from ..database import execute, log_audit, query, query_one, utcnow
@@ -436,3 +436,65 @@ async def delete_backup(request: Request, backup_id: int,
     execute("DELETE FROM backups WHERE id = ?", (backup_id,))
     log_audit(user["username"], "Удалён бэкап", row["filename"], ip=client_ip(request))
     return {"ok": True}
+
+
+@router.post("/api/backups/bulk-delete")
+async def bulk_delete_backups(request: Request,
+                              user=Depends(require("backups.delete"))):
+    """Удалить выбранные файлы бэкапов с сервера."""
+    lang = resolve_lang(request, user)
+    payload = await request.json()
+    raw_ids = payload.get("backup_ids") if isinstance(payload, dict) else None
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return JSONResponse(
+            {"error": i18n.translate("Не выбрано ни одного файла", lang)},
+            status_code=400,
+        )
+    if any(isinstance(value, bool) or not isinstance(value, int) or value <= 0
+           for value in raw_ids):
+        return JSONResponse(
+            {"error": i18n.translate("Некорректный список файлов", lang)},
+            status_code=400,
+        )
+
+    backup_ids = list(dict.fromkeys(raw_ids))
+    placeholders = ",".join("?" for _ in backup_ids)
+    rows = query(
+        f"SELECT * FROM backups WHERE id IN ({placeholders})",
+        backup_ids,
+    )
+    if len(rows) != len(backup_ids):
+        return JSONResponse(
+            {"error": i18n.translate("Один или несколько файлов не найдены", lang)},
+            status_code=404,
+        )
+
+    # Проверяем доступ ко всему набору до удаления первого файла: нельзя
+    # частично удалить разрешённые копии, передав рядом чужой идентификатор.
+    if not permissions.sees_everything(user):
+        if any(row["device_id"] is None for row in rows):
+            raise Forbidden()
+        device_ids = [row["device_id"] for row in rows]
+        if not permissions.can_touch(user, device_ids):
+            raise Forbidden()
+
+    backup_root = settings.backup_dir.resolve()
+    for row in rows:
+        path = settings.backup_dir / row["filename"]
+        try:
+            path.resolve().relative_to(backup_root)
+        except ValueError:
+            # Повреждённая запись не должна дать удалить файл вне каталога.
+            pass
+        else:
+            if path.is_file() or path.is_symlink():
+                path.unlink(missing_ok=True)
+        execute("DELETE FROM backups WHERE id = ?", (row["id"],))
+
+    log_audit(
+        user["username"],
+        "Массовое удаление бэкапов",
+        f"{len(rows)} шт.",
+        ip=client_ip(request),
+    )
+    return {"ok": True, "deleted": len(rows)}
