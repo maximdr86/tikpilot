@@ -568,6 +568,7 @@ html[data-theme="dark"] .tag-pink   { color:#e493ba; background:#2e1c26; border-
     background: transparent;
     color: var(--text);
     font-size: 13px; font-weight: 500; font-family: inherit;
+    line-height: inherit;
     cursor: pointer; white-space: nowrap;
     transition: background .1s, border-color .1s, color .1s;
 }
@@ -629,6 +630,22 @@ textarea { min-height: 110px; resize: vertical; font-family: Consolas, Menlo, mo
 .modal.wide { max-width: 860px; }
 dialog.modal { width: min(600px, calc(100% - 32px)); padding: 0; }
 dialog.modal::backdrop { background: rgba(20, 28, 36, .55); }
+#winbox-export-modal {
+    color: var(--text);
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
+}
+#winbox-export-modal > form {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 34px);
+    max-height: calc(100dvh - 34px);
+}
+#winbox-export-modal .body {
+    min-height: 0;
+    max-height: none;
+    overflow-y: auto;
+}
 .modal header {
     padding: 10px 14px;
     background: var(--accent); color: #fff;
